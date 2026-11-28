@@ -1,14 +1,27 @@
 # archouse-learn
 
-A learning management system for UK schools. Teachers create courses and assign them; students work through lessons and track progress. Built with Next.js 16, Tailwind CSS, NextAuth v5, Prisma, and Prisma Postgres.
+A learning management system for UK schools. Teachers create courses and assign them; students work through lessons and track progress. Built with Next.js 16, Tailwind CSS, NextAuth v5, and Prisma 7.
+
+## Environments
+
+| | Dev (Mac Mini) | Live (AWS) |
+|---|---|---|
+| URL | Cloudflare Tunnel (varies) | https://learn.shoggs.co.uk |
+| Runtime | Docker Compose | ECS Fargate (512 CPU / 1024 MB) |
+| Database | Local PostgreSQL in Docker | RDS PostgreSQL 16 (eu-west-1) |
+| Config | `.env` file | Secrets Manager (`archouse-learn/env`) |
+| Deploy | `git pull` + container restart via webhook | GitHub Actions → ECR → CDK deploy |
+| Infrastructure | n/a | CDK stack `ArcLearnStack` |
+
+---
 
 ## Stack
 
 | Layer | Technology |
 |---|---|
 | Framework | Next.js 16 (App Router) |
-| Auth | NextAuth v5 (Auth.js) — credentials + JWT |
-| Database | Prisma Postgres via `@prisma/adapter-pg` |
+| Auth | NextAuth v5 (Auth.js) — credentials + Google OAuth |
+| Database | PostgreSQL 16 + Prisma 7 |
 | Styling | Tailwind CSS |
 | Runtime | Node.js 22, pnpm |
 
@@ -29,60 +42,54 @@ A learning management system for UK schools. Teachers create courses and assign 
 
 ---
 
-## Local setup
+## Dev environment (Mac Mini)
 
-### 1. Prerequisites
+The Mac Mini runs the app in Docker Compose with a local PostgreSQL container. A Cloudflare Tunnel exposes it publicly for testing.
 
-- Node.js 22+
-- pnpm (`npm install -g pnpm`)
-- A [Prisma Postgres](https://console.prisma.io) project (free tier is fine)
+### Prerequisites
 
-### 2. Install
+- Docker Desktop
+- `cloudflared` CLI
+- Node.js 22 + pnpm (for running scripts outside Docker)
+
+### First run
 
 ```bash
 git clone https://github.com/shawub/archouse-learn
 cd archouse-learn
-pnpm install
-```
-
-### 3. Configure environment
-
-```bash
 cp .env.example .env
+# Edit .env — see Environment variables below
+docker compose up -d
+docker logs -f archouse-learn   # ready when you see ▶ Local: http://localhost:3000
 ```
 
-Edit `.env`:
+### Environment variables (`.env`)
 
 ```env
-# Prisma Postgres connection string — from console.prisma.io → your project → Connection Details
-DATABASE_URL="postgresql://user:password@pooled.db.prisma.io:5432/postgres?sslmode=require"
+DATABASE_URL="postgresql://postgres:postgres@db:5432/archouse_learn"
 
-# Auth.js secret — generate once and keep it
-AUTH_SECRET="$(openssl rand -base64 32)"
+# Generate once: openssl rand -base64 32
+AUTH_SECRET="..."
 
-# Must match the URL you access the app on (update this when using a tunnel — see below)
+# Update to match your tunnel URL when sharing externally
 NEXTAUTH_URL="http://localhost:3000"
+ALLOWED_ORIGINS="localhost:3000"
+
+# Leave blank until Google OAuth is needed
+GOOGLE_CLIENT_ID=""
+GOOGLE_CLIENT_SECRET=""
+
+# Leave blank — reset links are written to the server log in dev
+RESEND_API_KEY=""
 ```
 
-### 4. Set up the database
+> Password reset links are logged to stdout (`[mailer] Password reset link for …`) when `RESEND_API_KEY` is not set. Links expire after 60 minutes and work once.
+
+### Seed credentials
 
 ```bash
-# Push the schema (no migration history, good for dev)
-pnpm db:push
-
-# Seed with demo users and sample courses
 pnpm db:seed
 ```
-
-### 5. Run
-
-```bash
-pnpm dev
-```
-
-Open [http://localhost:3000](http://localhost:3000).
-
-#### Seed credentials
 
 | Role | Email | Password |
 |---|---|---|
@@ -90,170 +97,118 @@ Open [http://localhost:3000](http://localhost:3000).
 | Student | alice@example.com | student123 |
 | Student | bob@example.com | student123 |
 
-#### Password reset
-
-There is no email provider yet, so reset links are written to the server log
-(`[mailer] Password reset link for …`) instead of being emailed. Links expire after
-60 minutes and work once. Accounts created with Google or Microsoft can use a reset link
-to add a password. Requests are rate-limited in memory (per process).
-
----
-
-## Running with Docker
-
-Docker is the recommended way to run archouse-learn in a shared or always-on environment (e.g. Mac Mini). The container builds Next.js at startup, so all runtime env vars are available during the build.
-
-### First run
+### Docker commands
 
 ```bash
-# Build the image and start the container
-docker compose up -d
-
-# Watch startup logs (build takes ~2 min on first run)
-docker logs -f archouse-learn
+docker compose up -d                   # start (or rebuild after Dockerfile changes)
+docker compose restart archouse-learn  # restart without rebuilding
+docker compose down                    # stop and remove containers
+docker logs -f archouse-learn          # tail logs
+docker exec -it archouse-learn sh      # shell inside the app container
 ```
 
-The app is ready when you see `▶ Local: http://localhost:3000`.
+### Auto-deploy on merge
 
-### Environment
+The factory's `/webhook/github` handler watches for push events on `main`. When a PR merges, it runs `git pull --rebase` on the local clone and restarts the container automatically.
 
-The container reads `.env` via `env_file`. Ensure `.env` is populated before starting (see [Local setup](#local-setup) above). `DATABASE_URL`, `AUTH_SECRET`, and `NEXTAUTH_URL` are required.
+**One-time setup:** in GitHub → archouse-learn → Settings → Webhooks, add `push` to the subscribed events on the existing factory webhook.
 
-For a public URL via Cloudflare Tunnel, set:
+### Cloudflare Tunnel (sharing externally)
 
-```env
-NEXTAUTH_URL="https://learn.yourdomain.com"
-ALLOWED_ORIGINS="learn.yourdomain.com"
+```bash
+cloudflared tunnel run archouse-learn
 ```
 
-Then restart the container:
+Update `.env` to match the tunnel hostname, then restart:
 
 ```bash
 docker compose restart archouse-learn
 ```
 
-### Useful commands
-
-```bash
-docker compose up -d              # start (or rebuild after Dockerfile changes)
-docker compose restart archouse-learn  # restart without rebuilding
-docker compose down               # stop and remove container
-docker logs -f archouse-learn     # tail logs
-docker exec -it archouse-learn sh # open a shell inside the container
-```
-
-### Auto-deploy on merge
-
-The factory's `/webhook/github` handler watches for push events on `archouse-learn`'s main branch. When a PR merges, it runs `git pull --rebase` on the local clone and restarts the container automatically.
-
-**One-time setup:** in GitHub → archouse-learn → Settings → Webhooks, add `push` to the subscribed events on the existing factory webhook.
+> `NEXTAUTH_URL` and `ALLOWED_ORIGINS` must always match the hostname you access the app on. Mismatches cause auth redirects and CSRF errors.
 
 ---
 
-## Publishing via Cloudflare Tunnel
+## Live environment (AWS)
 
-Cloudflare Tunnel gives the app a public HTTPS URL without port forwarding or a static IP. Two modes:
+Production runs on AWS ECS Fargate behind an ALB, with RDS PostgreSQL and ACM-managed TLS.
 
-### Quick tunnel (ad-hoc, no account needed)
+### Architecture
+
+```
+GitHub Actions
+  └─► ECR (archouse-learn image)
+        └─► ECS Fargate (ArcLearnStack-ClusterEB0386A7)
+              ├─► ALB → learn.shoggs.co.uk (Route 53 / ACM)
+              ├─► RDS PostgreSQL 16 (private subnet)
+              └─► Secrets Manager (archouse-learn/env)
+```
+
+### Deploy
+
+Every push to `main` triggers the GitHub Actions workflow:
+
+1. Authenticates to AWS via OIDC (role `github-actions-deploy`, no long-lived keys)
+2. Builds and pushes a Docker image tagged with `$GITHUB_SHA`
+3. Runs `cdk deploy --context imageTag=$GITHUB_SHA`
+4. ECS performs a rolling deploy with circuit breaker and rollback on failure
+
+### Infrastructure (CDK)
 
 ```bash
-cloudflared tunnel --url http://localhost:3000
+cd infra
+npm install
+npx cdk diff        # preview changes
+npx cdk deploy      # apply — normally done by CI, not by hand
 ```
 
-Cloudflare prints a temporary URL like `https://random-words.trycloudflare.com`. It lives as long as the process does.
+Stack is in `infra/lib/stack.ts`. CDK context in `infra/cdk.json`.
 
-**Before sharing the URL**, update `.env`:
+### Configuration
 
-```env
-NEXTAUTH_URL="https://random-words.trycloudflare.com"
-ALLOWED_ORIGINS="random-words.trycloudflare.com"
-```
-
-Then restart `pnpm dev`.
-
-### Named tunnel (persistent URL, requires Cloudflare account)
-
-A named tunnel keeps the same hostname across restarts.
+Secrets live in AWS Secrets Manager under `archouse-learn/env`. To update a value:
 
 ```bash
-# One-time setup
-cloudflared tunnel login
-cloudflared tunnel create archouse-learn
-cloudflared tunnel route dns archouse-learn learn.yourdomain.com
+# Fetch current secret, edit, re-put
+aws secretsmanager get-secret-value --secret-id archouse-learn/env \
+  --query SecretString --output text | jq '.'
+
+aws secretsmanager put-secret-value \
+  --secret-id archouse-learn/env \
+  --secret-string '{"DATABASE_URL":"...","AUTH_SECRET":"...","RESEND_API_KEY":"...","GOOGLE_CLIENT_ID":"...","GOOGLE_CLIENT_SECRET":"...","ALLOWED_ORIGINS":"https://learn.shoggs.co.uk"}'
 ```
 
-Create `~/.cloudflared/config.yml`:
-
-```yaml
-tunnel: archouse-learn
-credentials-file: ~/.cloudflared/<tunnel-id>.json
-
-ingress:
-  - hostname: learn.yourdomain.com
-    service: http://localhost:3000
-  - service: http_status:404
-```
-
-Run the tunnel:
+Then force a new ECS task to pick up the changes:
 
 ```bash
-cloudflared tunnel run archouse-learn
+aws ecs update-service \
+  --cluster ArcLearnStack-ClusterEB0386A7-7rHNjpf3E5or \
+  --service ArcLearnStack-Service9571FDD8-wROavAfv0lFz \
+  --force-new-deployment
 ```
 
-Update `.env`:
+### Monitoring
 
-```env
-NEXTAUTH_URL="https://learn.yourdomain.com"
-ALLOWED_ORIGINS="learn.yourdomain.com"
-```
+CloudWatch alarms (SNS topic `archouse-learn-alarms`):
 
-Restart `pnpm dev`.
+- ALB 5xx errors > 10 in 5 min
+- Healthy host count < 1 for 2 consecutive minutes
 
-> **Note:** `NEXTAUTH_URL` and `ALLOWED_ORIGINS` must always match the hostname you're accessing the app on. Mismatches cause auth redirects and CSRF errors.
-
----
-
-## Shutting down
-
-```bash
-# Stop the dev server
-Ctrl+C in the terminal running pnpm dev
-
-# Stop the tunnel
-Ctrl+C in the terminal running cloudflared tunnel run
-
-# Kill both if running in the background
-pkill -f "next dev"
-pkill -f "cloudflared"
-```
-
-To delete the tunnel entirely (removes it from Cloudflare):
-
-```bash
-cloudflared tunnel delete archouse-learn
-```
-
-To recreate it later:
-
-```bash
-cloudflared tunnel create archouse-learn
-cloudflared tunnel route dns archouse-learn learn.shoggs.org
-cloudflared tunnel run archouse-learn
-```
-
-The DNS CNAME for `learn.shoggs.org` persists in Cloudflare after tunnel deletion — no need to re-route DNS if you recreate the tunnel with the same name.
+Subscribe an email address to the SNS topic to receive alerts.
 
 ---
 
 ## Database scripts
 
 ```bash
-pnpm db:push       # sync schema without migrations (dev)
-pnpm db:migrate    # create a migration file and apply it (production-style)
+pnpm db:push       # sync schema without migrations (dev only)
+pnpm db:migrate    # create a migration file and apply it
 pnpm db:seed       # seed demo users and courses
-pnpm db:studio     # open Prisma Studio (local DB browser)
+pnpm db:studio     # open Prisma Studio
 pnpm db:generate   # regenerate Prisma client after schema changes
 ```
+
+Production migrations run automatically on container startup (`prisma migrate deploy`).
 
 ## Other scripts
 
