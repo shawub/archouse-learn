@@ -22,86 +22,50 @@ export class ArcLearnStack extends cdk.Stack {
     const imageTag = (this.node.tryGetContext('imageTag') as string | undefined) ?? 'latest'
 
     // ── VPC ──────────────────────────────────────────────────────────────────
-    // natGateways: 0 — NAT is provided by the custom instance below.
-    // subnetConfiguration is explicit so CDK creates PRIVATE_WITH_EGRESS subnets
-    // even without managed NAT; routes are added manually after the NAT instance
-    // is created.
+    const natProvider = ec2.NatProvider.instanceV2({
+      instanceType: ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.NANO),
+    })
+
     const vpc = new ec2.Vpc(this, 'Vpc', {
       maxAzs: 2,
-      natGateways: 0,
-      subnetConfiguration: [
-        { name: 'Public', subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 },
-        { name: 'Private', subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 24 },
-      ],
+      natGateways: 1,
+      natGatewayProvider: natProvider,
       gatewayEndpoints: {
         S3: { service: ec2.GatewayVpcEndpointAwsService.S3 },
       },
     })
 
-    // ── NAT instance ─────────────────────────────────────────────────────────
-    // NatProvider.instanceV2() generates user-data that uses `yum install
+    // ── NAT instance fix ──────────────────────────────────────────────────────
+    // NatInstanceProviderV2 generates user-data using `yum install
     // iptables-services`, which fails on AL2023 (uses dnf) and OOMs on a
-    // t4g.nano (512 MB). This construct uses the correct commands and adds a
-    // swap file so the package install succeeds within the memory budget.
-    const natUserData = ec2.UserData.forLinux()
-    natUserData.addCommands(
-      // Swap — required for dnf install to complete on 512 MB t4g.nano
+    // t4g.nano (512 MB RAM). Override the user-data and add SSM access.
+    const [natGatewayInstance] = natProvider.gatewayInstances as ec2.Instance[]
+
+    natGatewayInstance.role.addManagedPolicy(
+      iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore')
+    )
+
+    const fixedUserData = [
+      '#!/bin/bash',
       'dd if=/dev/zero of=/swapfile bs=128M count=4',
       'chmod 600 /swapfile',
       'mkswap /swapfile',
       'swapon /swapfile',
       'echo "/swapfile none swap defaults 0 0" >> /etc/fstab',
-      // IP forwarding
       'echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-nat.conf',
       'sysctl -p /etc/sysctl.d/99-nat.conf',
-      // Install iptables for AL2023
       'dnf install -y iptables-nft',
-      // Configure MASQUERADE on the default interface
       'IFACE=$(ip route | awk \'/^default/{print $5}\')',
       '/usr/sbin/iptables -t nat -A POSTROUTING -o $IFACE -j MASQUERADE',
       '/usr/sbin/iptables -F FORWARD',
       '/usr/sbin/iptables-save > /etc/iptables.rules',
-      // Persist rules across reboots
-      'echo -e "#!/bin/bash\\nsysctl -p /etc/sysctl.d/99-nat.conf\\n/usr/sbin/iptables-restore < /etc/iptables.rules" > /etc/rc.d/rc.local',
+      'printf "#!/bin/bash\\nsysctl -p /etc/sysctl.d/99-nat.conf\\n/usr/sbin/iptables-restore < /etc/iptables.rules\\n" > /etc/rc.d/rc.local',
       'chmod +x /etc/rc.d/rc.local',
       'systemctl enable rc-local 2>/dev/null || true',
-    )
+    ].join('\n')
 
-    const natSg = new ec2.SecurityGroup(this, 'NatSg', {
-      vpc,
-      description: 'NAT instance - allow all from VPC, all outbound',
-      allowAllOutbound: true,
-    })
-    natSg.addIngressRule(ec2.Peer.ipv4(vpc.vpcCidrBlock), ec2.Port.allTraffic())
-
-    const natRole = new iam.Role(this, 'NatRole', {
-      assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
-      managedPolicies: [
-        iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore'),
-      ],
-    })
-
-    const natInstance = new ec2.Instance(this, 'NatInstance', {
-      vpc,
-      instanceType: ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.NANO),
-      machineImage: ec2.MachineImage.latestAmazonLinux2023({
-        cpuType: ec2.AmazonLinuxCpuType.ARM_64,
-      }),
-      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
-      securityGroup: natSg,
-      userData: natUserData,
-      role: natRole,
-      sourceDestCheck: false,
-    })
-
-    for (const subnet of vpc.privateSubnets) {
-      (subnet as ec2.Subnet).addRoute('DefaultNatRoute', {
-        routerId: natInstance.instanceId,
-        routerType: ec2.RouterType.INSTANCE,
-        destinationCidrBlock: '0.0.0.0/0',
-        enablesInternetConnectivity: true,
-      })
-    }
+    const natCfnInstance = natGatewayInstance.node.defaultChild as ec2.CfnInstance
+    natCfnInstance.addOverride('Properties.UserData.Base64', cdk.Fn.base64(fixedUserData))
 
     // ── ECR (imported — created by workflow on first run) ─────────────────────
     const repo = ecr.Repository.fromRepositoryName(this, 'Repo', 'archouse-learn')
