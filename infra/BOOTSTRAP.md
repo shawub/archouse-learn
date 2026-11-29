@@ -10,7 +10,7 @@ One-time setup steps to provision the AWS and DNS infrastructure from scratch. A
 - [x] 4. DNS
 - [x] 5. First deploy
 - [x] 6. Populate secrets
-- [ ] 7. Google OAuth redirect URI
+- [x] 7. Google OAuth redirect URI
 - [ ] 8. Monitoring alerts
 
 ---
