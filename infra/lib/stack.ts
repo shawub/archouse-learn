@@ -23,9 +23,16 @@ export class ArcLearnStack extends cdk.Stack {
 
     // ── VPC ──────────────────────────────────────────────────────────────────
     // natGateways: 0 — NAT is provided by the custom instance below.
+    // subnetConfiguration is explicit so CDK creates PRIVATE_WITH_EGRESS subnets
+    // even without managed NAT; routes are added manually after the NAT instance
+    // is created.
     const vpc = new ec2.Vpc(this, 'Vpc', {
       maxAzs: 2,
       natGateways: 0,
+      subnetConfiguration: [
+        { name: 'Public', subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 },
+        { name: 'Private', subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 24 },
+      ],
       gatewayEndpoints: {
         S3: { service: ec2.GatewayVpcEndpointAwsService.S3 },
       },
