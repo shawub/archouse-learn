@@ -38,6 +38,8 @@ aws iam create-open-id-connect-provider \
 
 ### 2b. Create the IAM role
 
+GitHub's OIDC token includes numeric user and repo IDs in the `sub` claim to prevent sub-claim collisions if a username is ever transferred. The format is `repo:USERNAME@USER_ID/REPO@REPO_ID:ref:...`. Use the numeric IDs for a more secure pin.
+
 ```bash
 aws iam create-role \
   --role-name github-actions-deploy \
@@ -48,12 +50,14 @@ aws iam create-role \
       "Principal": { "Federated": "arn:aws:iam::877353262122:oidc-provider/token.actions.githubusercontent.com" },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
-        "StringLike": { "token.actions.githubusercontent.com:sub": "repo:shawub/archouse-learn:*" },
+        "StringLike": { "token.actions.githubusercontent.com:sub": "repo:shawub@9460933/archouse-learn@1437216158:*" },
         "StringEquals": { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" }
       }
     }]
   }'
 ```
+
+> To find the IDs for a different repo: user ID from `gh api user --jq .id`, repo ID from `gh api repos/OWNER/REPO --jq .id`.
 
 ### 2c. Attach permissions
 
