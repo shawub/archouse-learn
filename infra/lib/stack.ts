@@ -69,7 +69,7 @@ export class ArcLearnStack extends cdk.Stack {
 
     const natSg = new ec2.SecurityGroup(this, 'NatSg', {
       vpc,
-      description: 'NAT instance — allow all from VPC, all outbound',
+      description: 'NAT instance - allow all from VPC, all outbound',
       allowAllOutbound: true,
     })
     natSg.addIngressRule(ec2.Peer.ipv4(vpc.vpcCidrBlock), ec2.Port.allTraffic())
