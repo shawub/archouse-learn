@@ -24,6 +24,9 @@ export class ArcLearnStack extends cdk.Stack {
     const vpc = new ec2.Vpc(this, 'Vpc', {
       maxAzs: 2,
       natGateways: 1,
+      natGatewayProvider: ec2.NatProvider.instanceV2({
+        instanceType: ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.NANO),
+      }),
     })
 
     // ── ECR (imported — created by workflow on first run) ─────────────────────
