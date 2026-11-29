@@ -65,7 +65,7 @@ export class ArcLearnStack extends cdk.Stack {
     ].join('\n')
 
     const natCfnInstance = natGatewayInstance.node.defaultChild as ec2.CfnInstance
-    natCfnInstance.addOverride('Properties.UserData.Base64', cdk.Fn.base64(fixedUserData))
+    natCfnInstance.addOverride('Properties.UserData', cdk.Fn.base64(fixedUserData))
 
     // ── ECR (imported — created by workflow on first run) ─────────────────────
     const repo = ecr.Repository.fromRepositoryName(this, 'Repo', 'archouse-learn')
