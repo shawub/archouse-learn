@@ -160,6 +160,7 @@ export class ArcLearnStack extends cdk.Stack {
       environment: {
         NODE_ENV: 'production',
         AUTH_TRUST_HOST: 'true',
+        NEXTAUTH_URL: 'https://learn.shoggs.co.uk',
       },
       portMappings: [{ containerPort: 3000 }],
       logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'archouse-learn' }),
