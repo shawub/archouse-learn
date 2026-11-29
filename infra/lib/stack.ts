@@ -45,8 +45,14 @@ export class ArcLearnStack extends cdk.Stack {
       iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore')
     )
 
-    const fixedUserData = [
-      '#!/bin/bash',
+    const natCfnInstance = natGatewayInstance.node.defaultChild as ec2.CfnInstance
+
+    // cfn-signal tells CloudFormation the NAT instance is fully ready before CF
+    // proceeds to update the ECS service, preventing a race where ECS tasks
+    // start before iptables MASQUERADE is active. With -xe, any failed command
+    // exits the script without reaching cfn-signal; CF times out and rolls back.
+    const natUserData = [
+      '#!/bin/bash -xe',
       'dd if=/dev/zero of=/swapfile bs=128M count=4',
       'chmod 600 /swapfile',
       'mkswap /swapfile',
@@ -54,7 +60,7 @@ export class ArcLearnStack extends cdk.Stack {
       'echo "/swapfile none swap defaults 0 0" >> /etc/fstab',
       'echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-nat.conf',
       'sysctl -p /etc/sysctl.d/99-nat.conf',
-      'dnf install -y iptables-nft',
+      'dnf install -y iptables-nft aws-cfn-bootstrap',
       'IFACE=$(ip route | awk \'/^default/{print $5}\')',
       '/usr/sbin/iptables -t nat -A POSTROUTING -o $IFACE -j MASQUERADE',
       '/usr/sbin/iptables -F FORWARD',
@@ -62,10 +68,13 @@ export class ArcLearnStack extends cdk.Stack {
       'printf "#!/bin/bash\\nsysctl -p /etc/sysctl.d/99-nat.conf\\n/usr/sbin/iptables-restore < /etc/iptables.rules\\n" > /etc/rc.d/rc.local',
       'chmod +x /etc/rc.d/rc.local',
       'systemctl enable rc-local 2>/dev/null || true',
+      `/opt/aws/bin/cfn-signal -e 0 --stack ${this.stackName} --resource ${natCfnInstance.logicalId} --region ${this.region}`,
     ].join('\n')
 
-    const natCfnInstance = natGatewayInstance.node.defaultChild as ec2.CfnInstance
-    natCfnInstance.addOverride('Properties.UserData', cdk.Fn.base64(fixedUserData))
+    natCfnInstance.addOverride('Properties.UserData', cdk.Fn.base64(natUserData))
+    natCfnInstance.cfnOptions.creationPolicy = {
+      resourceSignal: { count: 1, timeout: 'PT10M' },
+    }
 
     // ── ECR (imported — created by workflow on first run) ─────────────────────
     const repo = ecr.Repository.fromRepositoryName(this, 'Repo', 'archouse-learn')
