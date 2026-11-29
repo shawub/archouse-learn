@@ -48,6 +48,8 @@ Used by `/wayfinder`; `/to-tickets` uses **Blocking** too. The **map** is a sing
 - **Release**: only after the prior worker is confirmed stopped, the coordinator removes the assignee and appends `Claim released: <worker-session-id>` with **Comment on an issue**. Claims without a matching later release remain active until the ticket closes.
 - **Resolve**: `gh issue comment <n> --body "<answer>"`, then `gh issue close <n>`, then append a context pointer (gist + link) to the map's Decisions-so-far.
 
+- **List maps**: list GitHub issues with `wayfinder:map` label (all states). **Also** check `.scratch/` for local planning artifacts from before the GitHub tracker switch — list any `map.md` files found there alongside the GitHub results. Both sources are authoritative for their era.
+
 ## Note on local planning artifacts
 
 Wayfinder maps and decisions for work completed before this tracker switch remain as local markdown in `.scratch/`. Those are resolved planning artifacts and do not need migrating. All new wayfinder maps and implementation tickets go to GitHub.
