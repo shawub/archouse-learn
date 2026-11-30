@@ -57,6 +57,22 @@ model PasswordResetToken {
   @@index([userId])
 }
 
+// A new OAuth user who still has to pick a role on /complete-registration.
+// Keyed by the SHA-256 hash of a random, single-use, browser-bound token (10-minute TTL).
+// Provider access/refresh tokens are never stored here.
+model PendingOAuthRegistration {
+  id                String   @id @default(cuid())
+  tokenHash         String   @unique
+  provider          String
+  providerAccountId String
+  name              String?
+  email             String
+  expiresAt         DateTime
+  createdAt         DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
 // ─── Platform models ──────────────────────────────────────────────────────────
 
 model User {

@@ -20,8 +20,13 @@ test('register: new user is allowed (role is applied by the adapter)', () => {
   }
 })
 
-test('login with no account redirects to /register with name and email prefilled', () => {
+test('login with no account and a verified email starts inline completion', () => {
   const d = decideOAuthSignIn(base)
+  assert.deepEqual(d, { action: 'complete-registration', email: 'pupil@school.uk', name: 'Pat Pupil' })
+})
+
+test('login with no account and an unverified email redirects to /register with name and email prefilled', () => {
+  const d = decideOAuthSignIn({ ...base, profile: { ...base.profile, email_verified: false } })
   assert.equal(d.action, 'redirect')
   const url = new URL((d as { to: string }).to, 'http://x')
   assert.equal(url.pathname, '/register')

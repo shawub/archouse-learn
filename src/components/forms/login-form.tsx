@@ -10,6 +10,9 @@ const oauthErrorMessages: Record<string, string> = {
     'An account with this email already exists, but your provider has not verified the email. Sign in with your password instead.',
   OAuthAccountConflict: 'This email is already linked to a different account with that provider.',
   OAuthNoEmail: 'Your provider did not share an email address, so we could not sign you in.',
+  OAuthExpired: 'Your sign-up link has expired or was already used. Please continue with Google (or your provider) again.',
+  OAuthEmailInUse:
+    'An account with this email already exists. Sign in with the method you used before (email and password, or that provider).',
 }
 
 export function LoginForm({
