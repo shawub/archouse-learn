@@ -10,7 +10,7 @@ import { buildProviders } from '@/lib/auth-providers'
 import { OAUTH_INTENT_COOKIE, parseIntent } from '@/lib/oauth-intent'
 import { withOAuthUserHandling } from '@/lib/oauth-adapter'
 import { normalizeEmail } from '@/lib/oauth-policy'
-import { authorizeOAuthCompletion, resolveOAuthSignIn } from '@/lib/pending-oauth-registration'
+import { resolveOAuthSignIn, runOAuthCompletion } from '@/lib/pending-oauth-registration'
 import { pendingOAuthStore } from '@/lib/pending-oauth-registration-store'
 import { clearPendingCookie, readPendingCookie, setPendingCookie } from '@/lib/pending-oauth-cookie'
 import { checkRateLimit } from '@/lib/rate-limit'
@@ -78,30 +78,24 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     // /complete-registration. Why a Credentials provider: calling
     // signIn('google') from a server action would start another OAuth round
     // trip, so instead this provider issues the session for the user it has
-    // just created. authorize() accepts only { token, role } plus the
-    // httpOnly binding cookie; the token must be a valid, unexpired, unused
-    // pending registration, and is consumed in the same transaction that
-    // creates the User + Account. It never accepts an email or password and
-    // can never sign in an existing user. It is not shown as a login option.
+    // just created. authorize() accepts only { role } from the request and
+    // reads the pending token from the httpOnly binding cookie alone; the
+    // token must be a valid, unexpired, unused pending registration, and is
+    // consumed in the same transaction that creates the User + Account. The
+    // cookie is cleared after use and on expiry or failure. It never accepts
+    // an email, password or token in the body and can never sign in an
+    // existing user. It is not shown as a login option.
     Credentials({
       id: 'oauth-completion',
       name: 'OAuth completion',
-      credentials: { token: {}, role: {} },
+      credentials: { role: {} },
       async authorize(credentials, request) {
-        let result
-        try {
-          result = await authorizeOAuthCompletion(
-            { credentials, cookieToken: await readPendingCookie(), ip: clientIpFrom(request) },
-            { store: pendingOAuthStore, checkRateLimit },
-          )
-        } catch (err) {
-          // Always throw an AuthError: Auth.js debug-logs the request body (which
-          // holds the raw token) for any other error type.
-          console.error('[oauth-completion] failed to complete registration', err)
-          throw new OAuthCompletionError('invalid')
-        }
+        const result = await runOAuthCompletion(
+          { credentials, ip: clientIpFrom(request) },
+          { store: pendingOAuthStore, checkRateLimit, readCookie: readPendingCookie, clearCookie: clearPendingCookie },
+        )
+        // Always throw an AuthError so Auth.js never debug-logs the request.
         if (!result.ok) throw new OAuthCompletionError(result.reason)
-        await clearPendingCookie()
         return result.user
       },
     }),

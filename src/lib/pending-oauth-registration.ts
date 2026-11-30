@@ -1,4 +1,3 @@
-import { timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 import type { RateLimitOptions } from '@/lib/rate-limit'
 import { generateToken, hashToken } from '@/lib/password-reset'
@@ -19,9 +18,12 @@ import {
 // - The token is 32 bytes from the CSPRNG (base64url). Only its SHA-256 hash is
 //   stored, as the PendingOAuthRegistration key. The raw token is never stored
 //   and never logged.
-// - The token is bound to the browser: it travels in the completion URL *and*
-//   in an httpOnly, SameSite=Lax (Secure in production) cookie. Both must be
-//   present and equal, so a URL leaked via referrer, logs or history is useless.
+// - The raw token is carried only in an httpOnly, SameSite=Lax (Secure in
+//   production) binding cookie. The /complete-registration URL carries no
+//   secret, so nothing sensitive reaches browser history, referrers or access
+//   logs. Any `token` query parameter (e.g. from an old link) is ignored and is
+//   never treated as a credential.
+// - The cookie is cleared once the token is used, and on expiry or failure.
 // - It is single-use with a 10-minute TTL, and it is consumed in the same
 //   transaction that creates the User and Account.
 // - Nothing is ever linked to an existing account: if the email is already
@@ -154,32 +156,45 @@ export async function resolveOAuthSignIn(input: OAuthSignInInput, deps: OAuthSig
       : loginErrorUrl('OAuthEmailNotVerified', decision.email)
   }
   await deps.setBindingCookie(result.token, new Date(now.getTime() + PENDING_TTL_MS))
-  return completeRegistrationUrl(result.token)
+  return completeRegistrationUrl()
 }
 
 // ─── Looking up / completing ─────────────────────────────────────────────────
 
-/** Constant-time check that the URL token and the cookie are present and identical. */
-export function tokenMatchesCookie(token: unknown, cookieToken: unknown): token is string {
-  if (typeof token !== 'string' || typeof cookieToken !== 'string' || !token || !cookieToken) return false
-  // Compare fixed-length digests so the comparison doesn't leak length.
-  return timingSafeEqual(Buffer.from(hashToken(token), 'hex'), Buffer.from(hashToken(cookieToken), 'hex'))
-}
+const isToken = (value: unknown): value is string => typeof value === 'string' && value !== ''
 
 /**
- * Read-only lookup for rendering the completion page. Never consumes the token.
- * Opportunistically deletes expired rows.
+ * Read-only lookup for rendering the completion page, keyed by the binding
+ * cookie alone. Never consumes the token. Opportunistically deletes expired rows.
  */
 export async function findPendingRegistration(
   store: PendingOAuthStore,
-  input: { token: unknown; cookieToken: unknown },
+  input: { cookieToken: unknown },
   now: Date = new Date(),
 ): Promise<PendingRegistrationRecord | null> {
-  if (!tokenMatchesCookie(input.token, input.cookieToken)) return null
-  const record = await store.findByTokenHash(hashToken(input.token))
+  if (!isToken(input.cookieToken)) return null
+  const record = await store.findByTokenHash(hashToken(input.cookieToken))
   await store.deleteExpired(now)
   if (!record || record.expiresAt.getTime() <= now.getTime()) return null
   return record
+}
+
+export type CompletionPageResult =
+  | { ok: true; pending: PendingRegistrationRecord }
+  | { ok: false; redirectTo: string }
+
+/**
+ * Everything the /complete-registration page decides. It takes only the
+ * binding cookie: a `token` query parameter is never read, so an old link
+ * without the cookie always ends at /login?error=OAuthExpired.
+ */
+export async function loadCompletionPage(
+  store: PendingOAuthStore,
+  input: { cookieToken: unknown },
+  now: Date = new Date(),
+): Promise<CompletionPageResult> {
+  const pending = await findPendingRegistration(store, { cookieToken: input.cookieToken }, now)
+  return pending ? { ok: true, pending } : { ok: false, redirectTo: loginErrorUrl('OAuthExpired') }
 }
 
 export type CompleteResult =
@@ -193,14 +208,14 @@ export type CompleteResult =
  */
 export async function completeRegistration(
   store: PendingOAuthStore,
-  input: { token: unknown; cookieToken: unknown; role: unknown },
+  input: { cookieToken: unknown; role: unknown },
   now: Date = new Date(),
 ): Promise<CompleteResult> {
   const role = roleSchema.safeParse(input.role)
   if (!role.success) return { ok: false, reason: 'invalid-role' }
 
-  if (!tokenMatchesCookie(input.token, input.cookieToken)) return { ok: false, reason: 'invalid' }
-  const tokenHash = hashToken(input.token)
+  if (!isToken(input.cookieToken)) return { ok: false, reason: 'invalid' }
+  const tokenHash = hashToken(input.cookieToken)
 
   const record = await store.findByTokenHash(tokenHash)
   await store.deleteExpired(now)
@@ -238,14 +253,15 @@ export type AuthorizeCompletionDeps = {
 
 export type AuthorizeCompletionResult = CompleteResult | { ok: false; reason: 'rate-limited'; email?: string }
 
-const completionCredentialsSchema = z.object({ token: z.string(), role: z.unknown() })
+const completionCredentialsSchema = z.object({ role: z.unknown() })
 
 /**
- * The whole of the 'oauth-completion' provider's authorize(). It reads only
- * `token` and `role` from the submitted credentials (anything else, such as an
- * email or password, is ignored) plus the binding cookie, and succeeds only
- * for a valid, unexpired, unused pending token whose cookie matches. It can
- * never sign in an existing user: it only returns the user it just created.
+ * The core of the 'oauth-completion' provider's authorize(). It reads only
+ * `role` from the submitted credentials (anything else, such as a token, an
+ * email or a password, is ignored) and takes the pending token from the
+ * binding cookie alone. It succeeds only for a valid, unexpired, unused
+ * pending token. It can never sign in an existing user: it only returns the
+ * user it just created.
  */
 export async function authorizeOAuthCompletion(
   input: { credentials: unknown; cookieToken: string | undefined; ip: string },
@@ -260,10 +276,39 @@ export async function authorizeOAuthCompletion(
 
   const result = await completeRegistration(
     deps.store,
-    { token: parsed.data.token, cookieToken: input.cookieToken, role: parsed.data.role },
+    { cookieToken: input.cookieToken, role: parsed.data.role },
     now,
   )
   if (!result.ok) console.warn(`[oauth-completion] rejected: ${result.reason}`)
+  return result
+}
+
+export type RunCompletionDeps = AuthorizeCompletionDeps & {
+  readCookie: () => Promise<string | undefined> | string | undefined
+  clearCookie: () => Promise<void> | void
+}
+
+/**
+ * The provider's authorize() with cookie handling: reads the token from the
+ * binding cookie, and clears the cookie once the token is used, and on expiry
+ * or any other terminal failure (unknown/used token, conflict, unexpected
+ * error). The cookie is kept only for `invalid-role` and `rate-limited`, where
+ * the token is still valid and the user can simply try again. Unexpected
+ * errors are logged and reported as `invalid`; the raw token is never logged.
+ */
+export async function runOAuthCompletion(
+  input: { credentials: unknown; ip: string },
+  deps: RunCompletionDeps,
+): Promise<AuthorizeCompletionResult> {
+  let result: AuthorizeCompletionResult
+  try {
+    const cookieToken = await deps.readCookie()
+    result = await authorizeOAuthCompletion({ credentials: input.credentials, cookieToken, ip: input.ip }, deps)
+  } catch (err) {
+    console.error('[oauth-completion] failed to complete registration', err)
+    result = { ok: false, reason: 'invalid' }
+  }
+  if (result.ok || (result.reason !== 'invalid-role' && result.reason !== 'rate-limited')) await deps.clearCookie()
   return result
 }
 

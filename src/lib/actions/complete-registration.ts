@@ -13,8 +13,9 @@ const roleSchema = z.enum(ROLES, { errorMap: () => ({ message: 'Choose teacher o
 /**
  * Finishes an OAuth sign-up. The session is issued by the internal
  * 'oauth-completion' Credentials provider (see src/auth.ts), whose authorize()
- * rate-limits by IP, checks the token against the httpOnly binding cookie and
- * consumes it atomically while creating the account. The raw token is never logged.
+ * rate-limits by IP, reads the pending token from the httpOnly binding cookie
+ * (the form submits only the role) and consumes it atomically while creating
+ * the account. The raw token is never logged.
  */
 export async function completeRegistrationAction(
   _: CompleteRegistrationResult,
@@ -23,11 +24,8 @@ export async function completeRegistrationAction(
   const role = roleSchema.safeParse(formData.get('role'))
   if (!role.success) return { error: role.error.issues[0]?.message ?? 'Choose teacher or student' }
 
-  const token = formData.get('token')
-  if (typeof token !== 'string' || token === '') redirect(completionFailureUrl('invalid'))
-
   try {
-    await signIn('oauth-completion', { token, role: role.data, redirect: false })
+    await signIn('oauth-completion', { role: role.data, redirect: false })
   } catch (err) {
     if (!(err instanceof CredentialsSignin)) throw err
     switch (err.code) {

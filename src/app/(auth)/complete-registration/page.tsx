@@ -1,27 +1,22 @@
 import type { Metadata } from 'next'
 import { redirect } from 'next/navigation'
 import { CompleteRegistrationForm } from '@/components/forms/complete-registration-form'
-import { loginErrorUrl } from '@/lib/oauth-policy'
 import { readPendingCookie } from '@/lib/pending-oauth-cookie'
-import { findPendingRegistration } from '@/lib/pending-oauth-registration'
+import { loadCompletionPage } from '@/lib/pending-oauth-registration'
 import { pendingOAuthStore } from '@/lib/pending-oauth-registration-store'
 
 export const dynamic = 'force-dynamic'
 
-// The URL carries the pending token; never leak it to other sites via Referer.
+// The URL carries no secret (the pending token lives only in the httpOnly
+// cookie); no-referrer is kept as defence in depth.
 export const metadata: Metadata = { title: 'Finish signing up', referrer: 'no-referrer' }
 
-export default async function CompleteRegistrationPage({
-  searchParams,
-}: {
-  searchParams: Promise<{ token?: string | string[] }>
-}) {
-  const { token } = await searchParams
-  const raw = typeof token === 'string' ? token : ''
-
+// Search params are deliberately not read: a `token` query parameter from an
+// old link is never treated as a credential.
+export default async function CompleteRegistrationPage() {
   // Read-only: shows the welcome name, never consumes the token.
-  const pending = await findPendingRegistration(pendingOAuthStore, { token: raw, cookieToken: await readPendingCookie() })
-  if (!pending) redirect(loginErrorUrl('OAuthExpired'))
+  const page = await loadCompletionPage(pendingOAuthStore, { cookieToken: await readPendingCookie() })
+  if (!page.ok) redirect(page.redirectTo)
 
-  return <CompleteRegistrationForm token={raw} name={pending.name} email={pending.email} />
+  return <CompleteRegistrationForm name={page.pending.name} email={page.pending.email} />
 }
