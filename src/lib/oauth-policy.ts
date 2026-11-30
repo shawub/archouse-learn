@@ -22,8 +22,26 @@ export type OAuthSignInInput = {
 export type OAuthDecision =
   | { action: 'allow'; reason: 'existing-account' | 'link-verified' | 'register' }
   | { action: 'redirect'; to: string }
+  // New user with a provider-verified email who did not start from /register:
+  // the caller opens a pending registration and sends them to /complete-registration.
+  | { action: 'complete-registration'; email: string; name: string | null }
 
-export type OAuthErrorCode = 'OAuthNoEmail' | 'OAuthEmailNotVerified' | 'OAuthAccountConflict'
+export type OAuthErrorCode =
+  | 'OAuthNoEmail'
+  | 'OAuthEmailNotVerified'
+  | 'OAuthAccountConflict'
+  // Pending registration token missing, expired, already used or not bound to this browser.
+  | 'OAuthExpired'
+  // The email already belongs to an account; the user must sign in with their existing method.
+  | 'OAuthEmailInUse'
+
+/** The single URL of the role-picker page shown after OAuth for new users. */
+export const COMPLETE_REGISTRATION_PATH = '/complete-registration'
+
+export function completeRegistrationUrl(token?: string) {
+  if (!token) return COMPLETE_REGISTRATION_PATH
+  return `${COMPLETE_REGISTRATION_PATH}?${new URLSearchParams({ token })}`
+}
 
 export function normalizeEmail(email: unknown): string | null {
   if (typeof email !== 'string') return null
@@ -76,8 +94,16 @@ export function decideOAuthSignIn(input: OAuthSignInInput): OAuthDecision {
     return { action: 'allow', reason: 'link-verified' }
   }
 
-  // No account yet: only create one when the user started from /register.
+  // No account yet: only create one directly when the user started from /register.
   if (intent.source === 'register') return { action: 'allow', reason: 'register' }
 
+  // The provider vouches for the email: collect the role inline instead of
+  // bouncing the user to /register.
+  if (isEmailVerified(profile)) {
+    const name = typeof profile?.name === 'string' && profile.name.trim() !== '' ? profile.name.trim() : null
+    return { action: 'complete-registration', email, name }
+  }
+
+  // Unverified email: keep the existing /register prefill path.
   return { action: 'redirect', to: registerPrefillUrl(profile?.name, email) }
 }

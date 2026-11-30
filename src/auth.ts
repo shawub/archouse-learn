@@ -1,4 +1,4 @@
-import NextAuth from 'next-auth'
+import NextAuth, { CredentialsSignin } from 'next-auth'
 import Credentials from 'next-auth/providers/credentials'
 import { PrismaAdapter } from '@auth/prisma-adapter'
 import type { AdapterUser } from 'next-auth/adapters'
@@ -9,7 +9,11 @@ import { prisma } from '@/lib/db'
 import { buildProviders } from '@/lib/auth-providers'
 import { OAUTH_INTENT_COOKIE, parseIntent } from '@/lib/oauth-intent'
 import { withOAuthUserHandling } from '@/lib/oauth-adapter'
-import { decideOAuthSignIn, normalizeEmail } from '@/lib/oauth-policy'
+import { normalizeEmail } from '@/lib/oauth-policy'
+import { authorizeOAuthCompletion, resolveOAuthSignIn } from '@/lib/pending-oauth-registration'
+import { pendingOAuthStore } from '@/lib/pending-oauth-registration-store'
+import { clearPendingCookie, readPendingCookie, setPendingCookie } from '@/lib/pending-oauth-cookie'
+import { checkRateLimit } from '@/lib/rate-limit'
 import { authConfig } from './auth.config'
 
 const credentialsSchema = z.object({
@@ -27,6 +31,19 @@ async function findUserByEmailInsensitive(email: string) {
     where: { email: { equals: email, mode: 'insensitive' } },
     include: { accounts: { select: { provider: true, providerAccountId: true } } },
   })
+}
+
+/** Carries the rejection reason (never the token) back to the completion server action. */
+export class OAuthCompletionError extends CredentialsSignin {
+  constructor(reason: string) {
+    super(reason)
+    this.code = reason
+  }
+}
+
+function clientIpFrom(request: Request) {
+  const h = request.headers
+  return h.get('x-forwarded-for')?.split(',')[0]?.trim() || h.get('x-real-ip')?.trim() || 'unknown'
 }
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
@@ -57,6 +74,37 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         return { id: user.id, email: user.email, name: user.name, role: user.role }
       },
     }),
+    // Internal-only provider that finishes an OAuth sign-up started on
+    // /complete-registration. Why a Credentials provider: calling
+    // signIn('google') from a server action would start another OAuth round
+    // trip, so instead this provider issues the session for the user it has
+    // just created. authorize() accepts only { token, role } plus the
+    // httpOnly binding cookie; the token must be a valid, unexpired, unused
+    // pending registration, and is consumed in the same transaction that
+    // creates the User + Account. It never accepts an email or password and
+    // can never sign in an existing user. It is not shown as a login option.
+    Credentials({
+      id: 'oauth-completion',
+      name: 'OAuth completion',
+      credentials: { token: {}, role: {} },
+      async authorize(credentials, request) {
+        let result
+        try {
+          result = await authorizeOAuthCompletion(
+            { credentials, cookieToken: await readPendingCookie(), ip: clientIpFrom(request) },
+            { store: pendingOAuthStore, checkRateLimit },
+          )
+        } catch (err) {
+          // Always throw an AuthError: Auth.js debug-logs the request body (which
+          // holds the raw token) for any other error type.
+          console.error('[oauth-completion] failed to complete registration', err)
+          throw new OAuthCompletionError('invalid')
+        }
+        if (!result.ok) throw new OAuthCompletionError(result.reason)
+        await clearPendingCookie()
+        return result.user
+      },
+    }),
     // Google / Microsoft — only present when their env vars are set.
     ...buildProviders(),
   ],
@@ -82,16 +130,19 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       const email = normalizeEmail(profile?.email)
       const userByEmail = !userByAccount && email ? await findUserByEmailInsensitive(email) : null
 
-      const decision = decideOAuthSignIn({
-        provider: account.provider,
-        providerAccountId: account.providerAccountId,
-        profile: profile as Record<string, unknown> | undefined,
-        intent,
-        userByAccount: userByAccount ? { id: userByAccount.userId } : null,
-        userByEmail,
-      })
-
-      return decision.action === 'allow' ? true : decision.to
+      // New verified users get a pending registration + binding cookie and
+      // are sent to /complete-registration; see pending-oauth-registration.ts.
+      return resolveOAuthSignIn(
+        {
+          provider: account.provider,
+          providerAccountId: account.providerAccountId,
+          profile: profile as Record<string, unknown> | undefined,
+          intent,
+          userByAccount: userByAccount ? { id: userByAccount.userId } : null,
+          userByEmail,
+        },
+        { store: pendingOAuthStore, setBindingCookie: setPendingCookie },
+      )
     },
   },
   events: {
