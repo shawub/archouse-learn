@@ -4,11 +4,9 @@ import { useActionState } from 'react'
 import { completeRegistrationAction } from '@/lib/actions/complete-registration'
 
 export function CompleteRegistrationForm({
-  token,
   name,
   email,
 }: {
-  token: string
   name: string | null
   email: string
 }) {
@@ -27,8 +25,6 @@ export function CompleteRegistrationForm({
           {state.error}
         </div>
       )}
-
-      <input type="hidden" name="token" value={token} />
 
       <fieldset className="space-y-2" aria-describedby={state?.error ? 'complete-registration-error' : undefined}>
         <legend className="block text-sm font-medium text-gray-700">I am a…</legend>

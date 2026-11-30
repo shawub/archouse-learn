@@ -30,7 +30,7 @@ export type OAuthErrorCode =
   | 'OAuthNoEmail'
   | 'OAuthEmailNotVerified'
   | 'OAuthAccountConflict'
-  // Pending registration token missing, expired, already used or not bound to this browser.
+  // Pending registration cookie missing, or its token unknown, expired or already used.
   | 'OAuthExpired'
   // The email already belongs to an account; the user must sign in with their existing method.
   | 'OAuthEmailInUse'
@@ -38,9 +38,13 @@ export type OAuthErrorCode =
 /** The single URL of the role-picker page shown after OAuth for new users. */
 export const COMPLETE_REGISTRATION_PATH = '/complete-registration'
 
-export function completeRegistrationUrl(token?: string) {
-  if (!token) return COMPLETE_REGISTRATION_PATH
-  return `${COMPLETE_REGISTRATION_PATH}?${new URLSearchParams({ token })}`
+/**
+ * Where the OAuth callback sends a new user to pick their role. The URL never
+ * carries the pending token or any other secret: the raw token travels only in
+ * the httpOnly binding cookie (see src/lib/pending-oauth-cookie.ts).
+ */
+export function completeRegistrationUrl() {
+  return COMPLETE_REGISTRATION_PATH
 }
 
 export function normalizeEmail(email: unknown): string | null {

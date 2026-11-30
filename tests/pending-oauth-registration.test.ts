@@ -14,8 +14,11 @@ import {
   dashboardFor,
   findPendingRegistration,
   hashToken,
+  loadCompletionPage,
   resolveOAuthSignIn,
+  runOAuthCompletion,
   type AuthorizeCompletionDeps,
+  type RunCompletionDeps,
 } from '@/lib/pending-oauth-registration'
 import { createFakePendingStore, type FakeUser } from './helpers/fake-pending-oauth-store'
 
@@ -44,12 +47,27 @@ function setup(users: FakeUser[] = []) {
   return { ...fake, cookies, signInDeps, authDeps }
 }
 
-/** Runs the OAuth callback and returns the URL token and the cookie set for the browser. */
+/** Runs the OAuth callback and returns the redirect URL and the token set in the binding cookie. */
 async function startCompletion(ctx: ReturnType<typeof setup>, input: OAuthSignInInput = googleSignIn) {
   const to = await resolveOAuthSignIn(input, ctx.signInDeps)
   assert.equal(typeof to, 'string')
   const url = new URL(to as string, 'http://x')
-  return { url, token: url.searchParams.get('token')!, cookie: ctx.cookies.at(-1)?.token }
+  const cookie = ctx.cookies.at(-1)!.token
+  return { url, token: cookie, cookie }
+}
+
+/** A browser cookie jar for runOAuthCompletion: tracks reads and clears. */
+function cookieJar(ctx: ReturnType<typeof setup>, value: string | undefined) {
+  const jar = { value, cleared: 0 }
+  const deps: RunCompletionDeps = {
+    ...ctx.authDeps,
+    readCookie: () => jar.value,
+    clearCookie: () => {
+      jar.value = undefined
+      jar.cleared++
+    },
+  }
+  return { jar, deps }
 }
 
 function captureConsole() {
@@ -65,15 +83,17 @@ function captureConsole() {
 
 // ─── Callback ─────────────────────────────────────────────────────────────────
 
-test('a new verified Google user is redirected to /complete-registration with a browser-bound token', async () => {
+test('a new verified Google user is redirected to plain /complete-registration; the token is only in the cookie', async () => {
   const ctx = setup()
-  const { url, token, cookie } = await startCompletion(ctx)
+  const { url, token } = await startCompletion(ctx)
 
   assert.equal(url.pathname, '/complete-registration')
   assert.equal(url.pathname, COMPLETE_REGISTRATION_PATH)
+  assert.equal(url.search, '', 'the redirect carries no query string at all')
+  assert.equal(url.searchParams.get('token'), null)
+  assert.ok(!url.href.includes(token), 'the raw token is not in the URL')
   assert.ok(isPublicPath(url.pathname), 'middleware must let the completion page through')
   assert.match(token, /^[A-Za-z0-9_-]{43}$/, '32 random bytes, base64url')
-  assert.equal(cookie, token, 'the binding cookie holds the same token')
   assert.equal(ctx.cookies[0].expires.getTime(), T0.getTime() + PENDING_TTL_MS)
 
   const rows = ctx.pending()
@@ -158,29 +178,67 @@ test('expired rows are deleted opportunistically on create and on lookup', async
 
   const { token } = await startCompletion(ctx, { ...googleSignIn, providerAccountId: 'g-3', profile: { ...googleSignIn.profile, email: 'c@school.uk' } })
   assert.equal(ctx.pending().length, 2)
-  assert.equal(await findPendingRegistration(ctx.store, { token, cookieToken: token }, later(3 * PENDING_TTL_MS)), null)
+  assert.equal(await findPendingRegistration(ctx.store, { cookieToken: token }, later(3 * PENDING_TTL_MS)), null)
   assert.equal(ctx.pending().length, 0, 'lookup removed the expired rows')
 })
 
 // ─── Completion page ──────────────────────────────────────────────────────────
 
-test('the page lookup shows the pending name and does not consume the token', async () => {
+test('the page lookup reads the cookie alone, shows the pending name and does not consume the token', async () => {
   const ctx = setup()
-  const { token, cookie } = await startCompletion(ctx)
-  const record = await findPendingRegistration(ctx.store, { token, cookieToken: cookie }, T0)
+  const { cookie } = await startCompletion(ctx)
+  const record = await findPendingRegistration(ctx.store, { cookieToken: cookie }, T0)
   assert.equal(record?.name, 'Nia Teacher')
-  assert.equal(await findPendingRegistration(ctx.store, { token, cookieToken: undefined }, T0), null)
+  const page = await loadCompletionPage(ctx.store, { cookieToken: cookie }, T0)
+  assert.equal(page.ok && page.pending.email, 'new.teacher@school.uk')
   assert.equal(ctx.pending().length, 1)
+})
+
+test('the page redirects to OAuthExpired for a missing, unknown, expired or used cookie', async () => {
+  const ctx = setup()
+  const { cookie } = await startCompletion(ctx)
+  const expired = { ok: false, redirectTo: '/login?error=OAuthExpired' }
+
+  for (const cookieToken of [undefined, '', 'not-a-real-token']) {
+    assert.deepEqual(await loadCompletionPage(ctx.store, { cookieToken }, T0), expired)
+  }
+  assert.deepEqual(await loadCompletionPage(ctx.store, { cookieToken: cookie }, later(PENDING_TTL_MS)), expired)
+
+  const used = await startCompletion(ctx, { ...googleSignIn, providerAccountId: 'g-2', profile: { ...googleSignIn.profile, email: 'b@school.uk' } })
+  assert.equal((await completeRegistration(ctx.store, { cookieToken: used.cookie, role: 'STUDENT' }, T0)).ok, true)
+  assert.deepEqual(await loadCompletionPage(ctx.store, { cookieToken: used.cookie }, T0), expired)
+})
+
+test('a ?token= query parameter from an old link is ignored: without the cookie it is OAuthExpired', async () => {
+  const ctx = setup()
+  const { token } = await startCompletion(ctx)
+  // An old-style link carrying the valid token in the URL.
+  const oldLink = new URL(`${COMPLETE_REGISTRATION_PATH}?${new URLSearchParams({ token })}`, 'http://x')
+  assert.equal(oldLink.searchParams.get('token'), token)
+
+  // The page takes only the cookie; there is no way to pass the query token in.
+  assert.deepEqual(await loadCompletionPage(ctx.store, { cookieToken: undefined }, T0), {
+    ok: false,
+    redirectTo: '/login?error=OAuthExpired',
+  })
+  // Submitting it as a credential to the provider is ignored too.
+  const { jar, deps } = cookieJar(ctx, undefined)
+  const result = await runOAuthCompletion({ credentials: { token, role: 'STUDENT' }, ip: '1.1.1.1' }, deps)
+  assert.deepEqual(result, { ok: false, reason: 'invalid' })
+  assert.equal(completionFailureUrl('invalid'), '/login?error=OAuthExpired')
+  assert.equal(jar.cleared, 1)
+  assert.equal(ctx.users.length, 0)
+  assert.equal(ctx.pending().length, 1, 'the pending row is untouched')
 })
 
 // ─── Submit ───────────────────────────────────────────────────────────────────
 
 test('a valid completion creates the User and Account, uses up the token and returns the user to sign in', async () => {
   const ctx = setup()
-  const { token, cookie } = await startCompletion(ctx)
+  const { cookie } = await startCompletion(ctx)
 
   const result = await authorizeOAuthCompletion(
-    { credentials: { token, role: 'TEACHER', callbackUrl: '/' }, cookieToken: cookie, ip: '1.1.1.1' },
+    { credentials: { role: 'TEACHER', callbackUrl: '/' }, cookieToken: cookie, ip: '1.1.1.1' },
     ctx.authDeps,
   )
   assert.equal(result.ok, true)
@@ -196,9 +254,9 @@ test('a valid completion creates the User and Account, uses up the token and ret
 
 test('a reused token is rejected and creates nothing more', async () => {
   const ctx = setup()
-  const { token, cookie } = await startCompletion(ctx)
-  assert.equal((await completeRegistration(ctx.store, { token, cookieToken: cookie, role: 'STUDENT' }, T0)).ok, true)
-  assert.deepEqual(await completeRegistration(ctx.store, { token, cookieToken: cookie, role: 'STUDENT' }, T0), {
+  const { cookie } = await startCompletion(ctx)
+  assert.equal((await completeRegistration(ctx.store, { cookieToken: cookie, role: 'STUDENT' }, T0)).ok, true)
+  assert.deepEqual(await completeRegistration(ctx.store, { cookieToken: cookie, role: 'STUDENT' }, T0), {
     ok: false,
     reason: 'invalid',
   })
@@ -208,10 +266,10 @@ test('a reused token is rejected and creates nothing more', async () => {
 
 test('concurrent submissions: only one wins the single-use token', async () => {
   const ctx = setup()
-  const { token, cookie } = await startCompletion(ctx)
+  const { cookie } = await startCompletion(ctx)
   const results = await Promise.all([
-    completeRegistration(ctx.store, { token, cookieToken: cookie, role: 'STUDENT' }, T0),
-    completeRegistration(ctx.store, { token, cookieToken: cookie, role: 'TEACHER' }, T0),
+    completeRegistration(ctx.store, { cookieToken: cookie, role: 'STUDENT' }, T0),
+    completeRegistration(ctx.store, { cookieToken: cookie, role: 'TEACHER' }, T0),
   ])
   assert.equal(results.filter(r => r.ok).length, 1)
   assert.equal(ctx.users.length, 1)
@@ -219,42 +277,119 @@ test('concurrent submissions: only one wins the single-use token', async () => {
 
 test('an expired token is rejected', async () => {
   const ctx = setup()
-  const { token, cookie } = await startCompletion(ctx)
-  const result = await completeRegistration(ctx.store, { token, cookieToken: cookie, role: 'STUDENT' }, later(PENDING_TTL_MS))
+  const { cookie } = await startCompletion(ctx)
+  const result = await completeRegistration(ctx.store, { cookieToken: cookie, role: 'STUDENT' }, later(PENDING_TTL_MS))
   assert.deepEqual(result, { ok: false, reason: 'expired' })
   assert.equal(ctx.users.length, 0)
   assert.equal(ctx.pending().length, 0, 'expired row removed on lookup')
 })
 
-test('a tampered token is rejected', async () => {
+test('a tampered (unknown) cookie token is rejected', async () => {
   const ctx = setup()
   const { token } = await startCompletion(ctx)
   const tampered = (token[0] === 'A' ? 'B' : 'A') + token.slice(1)
-  // Tampered in the URL only, and tampered consistently in both URL and cookie.
-  for (const [t, c] of [[tampered, token], [tampered, tampered]]) {
-    const result = await completeRegistration(ctx.store, { token: t, cookieToken: c, role: 'STUDENT' }, T0)
+  const result = await completeRegistration(ctx.store, { cookieToken: tampered, role: 'STUDENT' }, T0)
+  assert.deepEqual(result, { ok: false, reason: 'invalid' })
+  assert.equal(ctx.users.length, 0)
+  assert.equal(ctx.pending().length, 1)
+})
+
+test('a missing or non-string cookie is rejected', async () => {
+  const ctx = setup()
+  await startCompletion(ctx)
+  for (const cookieToken of [undefined, '', null, 42]) {
+    const result = await completeRegistration(ctx.store, { cookieToken, role: 'STUDENT' }, T0)
     assert.deepEqual(result, { ok: false, reason: 'invalid' })
   }
   assert.equal(ctx.users.length, 0)
   assert.equal(ctx.pending().length, 1)
 })
 
-test('a missing or mismatched cookie is rejected — the leaked URL alone is useless', async () => {
-  const ctx = setup()
-  const a = await startCompletion(ctx)
-  const b = await startCompletion(ctx, { ...googleSignIn, providerAccountId: 'g-2', profile: { ...googleSignIn.profile, email: 'b@school.uk' } })
+// ─── Provider authorize() with the binding cookie ─────────────────────────────
 
-  for (const cookieToken of [undefined, '', b.cookie]) {
-    const result = await completeRegistration(ctx.store, { token: a.token, cookieToken, role: 'STUDENT' }, T0)
-    assert.deepEqual(result, { ok: false, reason: 'invalid' })
+test('provider: a valid cookie completes registration, uses up the token and clears the cookie', async () => {
+  const ctx = setup()
+  const { cookie } = await startCompletion(ctx)
+  const { jar, deps } = cookieJar(ctx, cookie)
+
+  const result = await runOAuthCompletion({ credentials: { role: 'STUDENT' }, ip: '1.1.1.1' }, deps)
+  assert.equal(result.ok, true)
+  assert.equal(ctx.users.length, 1)
+  assert.equal(ctx.accounts.length, 1)
+  assert.equal(ctx.pending().length, 0, 'token consumed')
+  assert.equal(jar.cleared, 1)
+  assert.equal(jar.value, undefined, 'cookie cleared')
+})
+
+test('provider: missing, unknown, expired or reused cookie tokens are rejected and the cookie is cleared', async () => {
+  const ctx = setup()
+  const { cookie } = await startCompletion(ctx)
+
+  // Missing / unknown.
+  for (const value of [undefined, 'not-a-real-token']) {
+    const { jar, deps } = cookieJar(ctx, value)
+    assert.deepEqual(await runOAuthCompletion({ credentials: { role: 'STUDENT' }, ip: '1.1.1.1' }, deps), { ok: false, reason: 'invalid' })
+    assert.equal(jar.cleared, 1)
   }
-  // A cookie alone (no URL token) is refused too.
-  assert.deepEqual(await completeRegistration(ctx.store, { token: '', cookieToken: a.cookie, role: 'STUDENT' }, T0), {
-    ok: false,
-    reason: 'invalid',
-  })
-  assert.equal(ctx.users.length, 0)
-  assert.equal(ctx.pending().length, 2)
+
+  // Expired.
+  {
+    const { jar, deps } = cookieJar(ctx, cookie)
+    const result = await runOAuthCompletion({ credentials: { role: 'STUDENT' }, ip: '1.1.1.1' }, { ...deps, now: () => later(PENDING_TTL_MS) })
+    assert.deepEqual(result, { ok: false, reason: 'expired' })
+    assert.equal(jar.cleared, 1)
+    assert.equal(jar.value, undefined)
+  }
+
+  // Reused: the browser kept a copy of the cookie and replays it.
+  const fresh = await startCompletion(ctx, { ...googleSignIn, providerAccountId: 'g-2', profile: { ...googleSignIn.profile, email: 'b@school.uk' } })
+  const first = cookieJar(ctx, fresh.cookie)
+  assert.equal((await runOAuthCompletion({ credentials: { role: 'STUDENT' }, ip: '1.1.1.1' }, first.deps)).ok, true)
+  const replay = cookieJar(ctx, fresh.cookie)
+  assert.deepEqual(await runOAuthCompletion({ credentials: { role: 'STUDENT' }, ip: '1.1.1.1' }, replay.deps), { ok: false, reason: 'invalid' })
+  assert.equal(replay.jar.cleared, 1)
+  assert.equal(ctx.users.length, 1)
+})
+
+test('provider: conflict and unexpected errors clear the cookie; an invalid role or rate limit keeps it for a retry', async () => {
+  const users: FakeUser[] = []
+  const ctx = setup(users)
+  const { cookie } = await startCompletion(ctx)
+
+  const badRole = cookieJar(ctx, cookie)
+  assert.deepEqual(await runOAuthCompletion({ credentials: { role: 'ADMIN' }, ip: '1.1.1.1' }, badRole.deps), { ok: false, reason: 'invalid-role' })
+  assert.equal(badRole.jar.cleared, 0)
+
+  const limited = cookieJar(ctx, cookie)
+  const blocked = await runOAuthCompletion(
+    { credentials: { role: 'STUDENT' }, ip: '1.1.1.1' },
+    { ...limited.deps, checkRateLimit: () => ({ allowed: false }) },
+  )
+  assert.deepEqual(blocked, { ok: false, reason: 'rate-limited' })
+  assert.equal(limited.jar.cleared, 0)
+
+  const capture = captureConsole()
+  const broken = cookieJar(ctx, cookie)
+  let thrown
+  try {
+    thrown = await runOAuthCompletion(
+      { credentials: { role: 'STUDENT' }, ip: '1.1.1.1' },
+      { ...broken.deps, store: { ...ctx.store, findByTokenHash: async () => { throw new Error('db down') } } },
+    )
+  } finally {
+    capture.restore()
+  }
+  assert.deepEqual(thrown, { ok: false, reason: 'invalid' })
+  assert.equal(broken.jar.cleared, 1)
+  for (const line of capture.lines) assert.ok(!line.includes(cookie), 'token not logged on unexpected errors')
+
+  users.push({ id: 'pw', email: 'new.teacher@school.uk', name: 'Existing', role: 'STUDENT', passwordHash: 'h' })
+  const conflict = cookieJar(ctx, cookie)
+  const result = await runOAuthCompletion({ credentials: { role: 'STUDENT' }, ip: '1.1.1.1' }, conflict.deps)
+  assert.equal(result.ok, false)
+  assert.equal((result as { reason: string }).reason, 'conflict')
+  assert.equal(conflict.jar.cleared, 1)
+  assert.equal(ctx.accounts.length, 0)
 })
 
 test('every token failure maps to /login?error=OAuthExpired', () => {
@@ -266,11 +401,11 @@ test('every token failure maps to /login?error=OAuthExpired', () => {
 test('email conflict at submit time is refused inside the transaction without linking', async () => {
   const users: FakeUser[] = []
   const ctx = setup(users)
-  const { token, cookie } = await startCompletion(ctx)
+  const { cookie } = await startCompletion(ctx)
   // Someone registers the same email with a password before the role is submitted.
   users.push({ id: 'pw', email: 'New.Teacher@School.UK', name: 'Existing', role: 'STUDENT', passwordHash: 'h' })
 
-  const result = await completeRegistration(ctx.store, { token, cookieToken: cookie, role: 'TEACHER' }, T0)
+  const result = await completeRegistration(ctx.store, { cookieToken: cookie, role: 'TEACHER' }, T0)
   assert.deepEqual(result, { ok: false, reason: 'conflict', email: 'new.teacher@school.uk' })
   assert.equal(ctx.accounts.length, 0, 'nothing linked to the existing account')
   assert.equal(users.length, 1)
@@ -280,9 +415,9 @@ test('email conflict at submit time is refused inside the transaction without li
 
 test('a unique-constraint race on create is reported as a conflict and rolled back', async () => {
   const ctx = setup()
-  const { token, cookie } = await startCompletion(ctx)
+  const { cookie } = await startCompletion(ctx)
   ctx.accounts.push({ userId: 'other', type: 'oauth', provider: 'google', providerAccountId: 'g-123' })
-  const result = await completeRegistration(ctx.store, { token, cookieToken: cookie, role: 'TEACHER' }, T0)
+  const result = await completeRegistration(ctx.store, { cookieToken: cookie, role: 'TEACHER' }, T0)
   assert.equal(result.ok, false)
   assert.equal((result as { reason: string }).reason, 'conflict')
   assert.equal(ctx.users.length, 0)
@@ -290,14 +425,14 @@ test('a unique-constraint race on create is reported as a conflict and rolled ba
 
 test('an invalid or missing role is rejected and the token stays usable', async () => {
   const ctx = setup()
-  const { token, cookie } = await startCompletion(ctx)
+  const { cookie } = await startCompletion(ctx)
   for (const role of ['ADMIN', 'teacher', '', null, undefined]) {
-    const result = await completeRegistration(ctx.store, { token, cookieToken: cookie, role }, T0)
+    const result = await completeRegistration(ctx.store, { cookieToken: cookie, role }, T0)
     assert.deepEqual(result, { ok: false, reason: 'invalid-role' })
   }
   assert.equal(ctx.users.length, 0)
   assert.equal(ctx.pending().length, 1)
-  assert.equal((await completeRegistration(ctx.store, { token, cookieToken: cookie, role: 'STUDENT' }, T0)).ok, true)
+  assert.equal((await completeRegistration(ctx.store, { cookieToken: cookie, role: 'STUDENT' }, T0)).ok, true)
 })
 
 test('the internal provider ignores email/password and cannot sign in an existing user', async () => {
@@ -308,23 +443,27 @@ test('the internal provider ignores email/password and cannot sign in an existin
     { token: 'guess', role: 'TEACHER' },
     null,
   ]) {
-    const result = await authorizeOAuthCompletion({ credentials, cookieToken: 'guess', ip: '1.1.1.1' }, ctx.authDeps)
-    assert.equal(result.ok, false)
+    for (const cookieToken of ['guess', undefined]) {
+      const result = await authorizeOAuthCompletion({ credentials, cookieToken, ip: '1.1.1.1' }, ctx.authDeps)
+      assert.equal(result.ok, false)
+    }
   }
+  assert.equal(ctx.users.length, 1)
+  assert.equal(ctx.accounts.length, 0)
 })
 
 test('completion attempts are rate limited per IP with the existing limiter', async () => {
   const ctx = setup()
-  const { token, cookie } = await startCompletion(ctx)
+  const { cookie } = await startCompletion(ctx)
   for (let i = 0; i < RATE_LIMITS.ip.limit; i++) {
-    const r = await authorizeOAuthCompletion({ credentials: { token: `wrong-${i}`, role: 'STUDENT' }, cookieToken: cookie, ip: '6.6.6.6' }, ctx.authDeps)
+    const r = await authorizeOAuthCompletion({ credentials: { role: 'STUDENT' }, cookieToken: `wrong-${i}`, ip: '6.6.6.6' }, ctx.authDeps)
     assert.deepEqual(r, { ok: false, reason: 'invalid' })
   }
-  const blocked = await authorizeOAuthCompletion({ credentials: { token, role: 'STUDENT' }, cookieToken: cookie, ip: '6.6.6.6' }, ctx.authDeps)
+  const blocked = await authorizeOAuthCompletion({ credentials: { role: 'STUDENT' }, cookieToken: cookie, ip: '6.6.6.6' }, ctx.authDeps)
   assert.deepEqual(blocked, { ok: false, reason: 'rate-limited' })
   assert.equal(ctx.users.length, 0, 'a blocked attempt does not consume the token')
 
-  const otherIp = await authorizeOAuthCompletion({ credentials: { token, role: 'STUDENT' }, cookieToken: cookie, ip: '7.7.7.7' }, ctx.authDeps)
+  const otherIp = await authorizeOAuthCompletion({ credentials: { role: 'STUDENT' }, cookieToken: cookie, ip: '7.7.7.7' }, ctx.authDeps)
   assert.equal(otherIp.ok, true)
 })
 
@@ -336,15 +475,16 @@ test('the raw token never appears in logs', async () => {
     const started = await startCompletion(ctx)
     token = started.token
     const run = (credentials: unknown, cookieToken: string | undefined, now = T0) =>
-      authorizeOAuthCompletion({ credentials, cookieToken, ip: '1.1.1.1' }, { ...ctx.authDeps, now: () => now })
+      runOAuthCompletion({ credentials, ip: '1.1.1.1' }, { ...cookieJar(ctx, cookieToken).deps, now: () => now })
 
-    await run({ token, role: 'ADMIN' }, token)
-    await run({ token }, undefined)
-    await run({ token: token + 'x', role: 'STUDENT' }, token)
-    await run({ token, role: 'STUDENT' }, token, later(PENDING_TTL_MS + 1))
+    await run({ role: 'ADMIN' }, token)
+    await run({ token, role: 'STUDENT' }, undefined)
+    await run({ role: 'STUDENT' }, token + 'x')
+    await run({ role: 'STUDENT' }, token, later(PENDING_TTL_MS + 1))
     const again = await startCompletion(ctx)
-    await run({ token: again.token, role: 'STUDENT' }, again.cookie)
-    await run({ token: again.token, role: 'STUDENT' }, again.cookie)
+    await loadCompletionPage(ctx.store, { cookieToken: again.cookie }, T0)
+    await run({ role: 'STUDENT' }, again.cookie)
+    await run({ role: 'STUDENT' }, again.cookie)
     token += '|' + again.token
   } finally {
     capture.restore()
