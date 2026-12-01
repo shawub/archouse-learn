@@ -2,6 +2,19 @@
 
 One-time setup steps to provision the AWS and DNS infrastructure from scratch. After this is done, day-to-day deploys run automatically via GitHub Actions.
 
+## Progress
+
+- [x] 1. Bootstrap CDK
+- [x] 2. GitHub Actions IAM role
+- [x] 3. ECR repository
+- [x] 4. DNS
+- [x] 5. First deploy
+- [x] 6. Populate secrets
+- [x] 7. Google OAuth redirect URI
+- [ ] 8. Monitoring alerts
+
+---
+
 ## Prerequisites
 
 - AWS CLI configured with admin credentials for account `877353262122`

@@ -7,6 +7,7 @@ import * as ecr from 'aws-cdk-lib/aws-ecr'
 import * as ecs from 'aws-cdk-lib/aws-ecs'
 import * as ecsPatterns from 'aws-cdk-lib/aws-ecs-patterns'
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2'
+import * as iam from 'aws-cdk-lib/aws-iam'
 import * as rds from 'aws-cdk-lib/aws-rds'
 import * as route53 from 'aws-cdk-lib/aws-route53'
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager'
@@ -21,13 +22,59 @@ export class ArcLearnStack extends cdk.Stack {
     const imageTag = (this.node.tryGetContext('imageTag') as string | undefined) ?? 'latest'
 
     // ── VPC ──────────────────────────────────────────────────────────────────
+    const natProvider = ec2.NatProvider.instanceV2({
+      instanceType: ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.NANO),
+    })
+
     const vpc = new ec2.Vpc(this, 'Vpc', {
       maxAzs: 2,
       natGateways: 1,
-      natGatewayProvider: ec2.NatProvider.instanceV2({
-        instanceType: ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.NANO),
-      }),
+      natGatewayProvider: natProvider,
+      gatewayEndpoints: {
+        S3: { service: ec2.GatewayVpcEndpointAwsService.S3 },
+      },
     })
+
+    // ── NAT instance fix ──────────────────────────────────────────────────────
+    // NatInstanceProviderV2 generates user-data using `yum install
+    // iptables-services`, which fails on AL2023 (uses dnf) and OOMs on a
+    // t4g.nano (512 MB RAM). Override the user-data and add SSM access.
+    const [natGatewayInstance] = natProvider.gatewayInstances as ec2.Instance[]
+
+    natGatewayInstance.role.addManagedPolicy(
+      iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore')
+    )
+
+    const natCfnInstance = natGatewayInstance.node.defaultChild as ec2.CfnInstance
+
+    // cfn-signal tells CloudFormation the NAT instance is fully ready before CF
+    // proceeds to update the ECS service, preventing a race where ECS tasks
+    // start before iptables MASQUERADE is active. With -xe, any failed command
+    // exits the script without reaching cfn-signal; CF times out and rolls back.
+    const natUserData = [
+      '#!/bin/bash -xe',
+      'dd if=/dev/zero of=/swapfile bs=128M count=4',
+      'chmod 600 /swapfile',
+      'mkswap /swapfile',
+      'swapon /swapfile',
+      'echo "/swapfile none swap defaults 0 0" >> /etc/fstab',
+      'echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-nat.conf',
+      'sysctl -p /etc/sysctl.d/99-nat.conf',
+      'dnf install -y iptables-nft aws-cfn-bootstrap',
+      'IFACE=$(ip route | awk \'/^default/{print $5}\')',
+      '/usr/sbin/iptables -t nat -A POSTROUTING -o $IFACE -j MASQUERADE',
+      '/usr/sbin/iptables -F FORWARD',
+      '/usr/sbin/iptables-save > /etc/iptables.rules',
+      'printf "#!/bin/bash\\nsysctl -p /etc/sysctl.d/99-nat.conf\\n/usr/sbin/iptables-restore < /etc/iptables.rules\\n" > /etc/rc.d/rc.local',
+      'chmod +x /etc/rc.d/rc.local',
+      'systemctl enable rc-local 2>/dev/null || true',
+      `/opt/aws/bin/cfn-signal -e 0 --stack ${this.stackName} --resource ${natCfnInstance.logicalId} --region ${this.region}`,
+    ].join('\n')
+
+    natCfnInstance.addOverride('Properties.UserData', cdk.Fn.base64(natUserData))
+    natCfnInstance.cfnOptions.creationPolicy = {
+      resourceSignal: { count: 1, timeout: 'PT10M' },
+    }
 
     // ── ECR (imported — created by workflow on first run) ─────────────────────
     const repo = ecr.Repository.fromRepositoryName(this, 'Repo', 'archouse-learn')
@@ -93,6 +140,7 @@ export class ArcLearnStack extends cdk.Stack {
       environment: {
         NODE_ENV: 'production',
         AUTH_TRUST_HOST: 'true',
+        NEXTAUTH_URL: 'https://learn.shoggs.co.uk',
       },
       portMappings: [{ containerPort: 3000 }],
       logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'archouse-learn' }),

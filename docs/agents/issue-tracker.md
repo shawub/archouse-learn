@@ -38,16 +38,80 @@ API reference: [GitHub issue dependencies](https://docs.github.com/en/rest/issue
 
 ## Wayfinding operations
 
-Used by `/wayfinder`; `/to-tickets` uses **Blocking** too. The **map** is a single issue with **child** issues as tickets.
+Used by `/wayfinder`. The map and all decision tickets (research, grilling, prototype, task) live as local markdown in `.scratch/`. Only implementation tickets — created by `/to-tickets` from a completed spec — go to GitHub.
 
-- **Map**: a single issue labelled `wayfinder:map`, holding the Destination / Notes / Decisions so far / Added so far / Not yet specified / Out of scope body. `gh issue create --label wayfinder:map`.
-- **Child ticket**: an issue linked to the map as a GitHub sub-issue (`gh api` on the sub-issues endpoint). Where sub-issues aren't enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`). Once claimed, the ticket is assigned to the driving dev.
-- **Blocking**: GitHub's **native issue dependencies**, the canonical, UI-visible representation. Add an edge with `gh api --method POST repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`, where `<blocker-db-id>` is the blocker's numeric **database id** (`gh api repos/<owner>/<repo>/issues/<n> --jq .id`, _not_ the `#number` or `node_id`). GitHub reports `issue_dependencies_summary.blocked_by` (open blockers only, the live gate). Where dependencies aren't available, fall back to a `Blocked by: #<n>, #<n>` line at the top of the child body. A ticket is unblocked when every blocker is closed.
-- **Frontier query**: list the map's children with `gh api repos/<owner>/<repo>/issues/<map>/sub_issues --paginate` (or read the map's task list where sub-issues aren't enabled). Keep the open ones (`state == "open"`), drop any with an open blocker (`issue_dependencies_summary.blocked_by > 0`, or an open issue in the `Blocked by` line), an assignee, or an unreleased claim comment; first in map order wins.
-- **Claim**: assignment is not exclusive acquisition. Use `/wayfinder`'s single-coordinator protocol. Only the coordinator rechecks eligibility (including every comment page, fetched as in **List issues**) and writes `gh issue comment <n> --body "Claimed by: <worker-session-id>"`, then `gh issue edit <n> --add-assignee <worker-login>`. Read back both writes before granting that ticket to that session. An unreleased claim comment reserves the ticket even if assignment failed; the worker waits for the coordinator's grant before work.
-- **Release**: only after the prior worker is confirmed stopped, the coordinator removes the assignee and appends `Claim released: <worker-session-id>` with **Comment on an issue**. Claims without a matching later release remain active until the ticket closes.
-- **Resolve**: `gh issue comment <n> --body "<answer>"`, then `gh issue close <n>`, then append a context pointer (gist + link) to the map's Decisions-so-far.
+### File layout
 
-## Note on local planning artifacts
+Each effort lives under `.scratch/<effort-name>/`:
 
-Wayfinder maps live in `.scratch/<effort-name>/map.md` and tickets in `.scratch/<effort-name>/tickets/`. This is the standing convention for this repo; do not create wayfinder maps or tickets as GitHub issues. GitHub issues are used only for implementation work produced by `/to-tickets`.
+```
+.scratch/<effort-name>/
+  map.md                    ← the map
+  decisions/
+    01-<slug>.md            ← one file per ticket, numbered in creation order
+    02-<slug>.md
+  research/
+    <slug>.md               ← research artifacts linked from decision files
+  spec.md                   ← written by /to-spec when the map is done
+```
+
+### Map file format
+
+```markdown
+Type: wayfinder:map
+Status: open | closed
+Coordinator: <session-id>
+
+## Destination
+…
+
+## Notes
+…
+
+## Decisions so far
+- [<ticket title>](decisions/NN-slug.md): <one-sentence gist, ≤30 words>
+
+## Added so far
+…
+
+## Not yet specified
+…
+
+## Out of scope
+…
+```
+
+### Decision ticket file format
+
+```markdown
+Type: wayfinder:<research|grilling|prototype|task>
+Status: open | resolved | closed
+Closed: <date>             ← set on resolve or close
+
+## Parent
+[<effort name> map](../map.md)
+
+Blocked by: decisions/NN-slug.md, decisions/NN-slug.md   ← omit if unblocked
+
+## Question
+<the decision this ticket resolves>
+
+## Answer
+<written on resolution>
+```
+
+### Operations
+
+- **List maps**: `find .scratch -name "map.md" | sort`. Read each file's `Type`, `Status`, and `## Destination`.
+- **Map**: create `.scratch/<effort-name>/map.md` using the map file format above. `Status: open`. Record the coordinator session ID in the frontmatter.
+- **Child ticket**: create `.scratch/<effort-name>/decisions/NN-<slug>.md` (pad NN to two digits, increment from the highest existing number). Use the decision ticket file format above.
+- **Blocking**: a `Blocked by:` line in the ticket frontmatter listing relative paths to blocking ticket files. A ticket is unblocked when every listed file has `Status: resolved` or `Status: closed`.
+- **Frontier query**: read all decision files under the effort's `decisions/` directory. Keep files with `Status: open`, no unresolved `Blocked by:` entries, and no `Claimed by:` line without a matching later `Claim released:` line. First in numeric order wins.
+- **Claim**: the coordinator appends `Claimed by: <worker-session-id>` to the ticket file and reads it back before granting. An unreleased claim reserves the ticket.
+- **Release**: only after the prior worker is confirmed stopped, the coordinator appends `Claim released: <worker-session-id>` to the ticket file.
+- **Resolve**: write the answer into `## Answer`, set `Status: resolved` and `Closed: <date>`, then append a context pointer to the map's `## Decisions so far`.
+- **Close (out of scope)**: set `Status: closed` and `Closed: <date>`, append a one-line entry to the map's `## Out of scope`. Do not add to `## Decisions so far`.
+
+### Implementation tickets (from /to-tickets only)
+
+`/to-tickets` raises GitHub issues for buildable implementation work derived from a completed spec. Use the GitHub conventions above for those issues. Wayfinder itself never creates GitHub issues.
