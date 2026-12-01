@@ -50,4 +50,4 @@ Used by `/wayfinder`; `/to-tickets` uses **Blocking** too. The **map** is a sing
 
 ## Note on local planning artifacts
 
-Wayfinder maps and decisions for work completed before this tracker switch remain as local markdown in `.scratch/`. Those are resolved planning artifacts and do not need migrating. All new wayfinder maps and implementation tickets go to GitHub.
+Wayfinder maps live in `.scratch/<effort-name>/map.md` and tickets in `.scratch/<effort-name>/tickets/`. This is the standing convention for this repo; do not create wayfinder maps or tickets as GitHub issues. GitHub issues are used only for implementation work produced by `/to-tickets`.
