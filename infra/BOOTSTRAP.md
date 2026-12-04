@@ -282,3 +282,64 @@ curl -s -o /dev/null -w "%{http_code}" https://learn.shoggs.co.uk/api/health
 ```
 
 All three should return `CREATE_COMPLETE`, `{"Running":1,"Desired":1}`, and `200` respectively.
+
+---
+
+## Rebuild after teardown
+
+`ArcLearnStack` was destroyed on 2026-12-04 to save cost. This section covers bringing it back. It differs from a from-scratch build in the ways below.
+
+### Still in place (skip these steps)
+
+- 1 — CDK bootstrap (`CDKToolkit` stack)
+- 2 — `github-actions-deploy` IAM role and the GitHub OIDC provider
+- 3 — ECR repo `archouse-learn` (images kept)
+- 4 — Route 53 zones and the Squarespace nameserver delegation
+- 7 — Google OAuth redirect URI (the domain is unchanged)
+
+### Gone
+
+- Everything in the stack, including the `archouse-learn/env` secret. It was deleted outright with no recovery window, so you'll need all its values again: `AUTH_SECRET`, `RESEND_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`.
+- The database. A final snapshot survives: `arclearnstack-snapshot-db5d02a0a9-jwjgi4iblg19`.
+
+### Steps
+
+1. **Re-enable deploys.**
+   ```bash
+   gh workflow enable deploy.yml -R shawub/archouse-learn
+   ```
+   Merging to `main` deploys again from now on. Factory promotions with risk up to the `main` `autoMergeMaxRisk` setting merge automatically, so check that setting before you re-enable.
+
+2. **Choose the image.** A plain `npx cdk deploy` uses the `latest` tag, which is from 2026-11-28 and older than `main`. Deploy a specific image instead:
+   ```bash
+   cd infra
+   npx cdk deploy --context imageTag=<git sha of an image in ECR>
+   ```
+   Or let GitHub Actions do it: a push to `main` builds, pushes and deploys `$GITHUB_SHA`.
+
+3. **Secrets vs. the deployment circuit breaker.** The ECS task can't start until `archouse-learn/env` holds real values. The stack creates that secret with `REPLACE_ME` placeholders, and the service has `circuitBreaker: { rollback: true }`. So the first deploy can fail and roll the whole stack back before you've populated the secret.
+   - Fill in the secret (step 6 above) as soon as it appears in Secrets Manager while the deploy runs. If the stack rolls back anyway:
+   - Temporarily set `desiredCount: 0` in `lib/stack.ts`, deploy, populate the secret, set `desiredCount` back to `1`, and deploy again.
+
+4. **Database: start empty or restore.**
+   - **Empty:** nothing to do. The container runs `npx prisma migrate deploy` on start, so the schema is created automatically.
+   - **Restore data:** swap `rds.DatabaseInstance` for `rds.DatabaseInstanceFromSnapshot` in `lib/stack.ts` for the deploy that creates the database:
+     ```ts
+     const db = new rds.DatabaseInstanceFromSnapshot(this, 'Db', {
+       snapshotIdentifier: 'arclearnstack-snapshot-db5d02a0a9-jwjgi4iblg19',
+       credentials: rds.SnapshotCredentials.fromGeneratedSecret('postgres'),
+       // keep engine, instanceType, vpc, vpcSubnets, multiAz, backupRetention,
+       // deletionProtection and removalPolicy as in the current DatabaseInstance
+     })
+     ```
+     The snapshot keeps its own database name and encryption, so drop `databaseName` and `storageEncrypted`. `fromGeneratedSecret` resets the master password, so build `DATABASE_URL` from the new `DbSecretArn`. Check the master username against the snapshot first (`aws rds describe-db-snapshots`); CDK's default is `postgres`. Once the instance exists, leave the code as `DatabaseInstanceFromSnapshot`. Switching back to `DatabaseInstance` replaces the database.
+
+5. **Resource names changed.** The cluster and service names written into step 6 and **Verification** belong to the old stack. Read the new ones from the stack outputs:
+   ```bash
+   aws cloudformation describe-stacks --stack-name ArcLearnStack \
+     --query "Stacks[0].Outputs[?OutputKey=='ClusterName' || OutputKey=='ServiceName']" --output table
+   ```
+
+6. **Alarms:** the SNS topic is new, so redo step 8 to subscribe your email again.
+
+7. **Verify** with the checks in **Verification**, using the new names.
