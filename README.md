@@ -210,6 +210,49 @@ pnpm db:generate   # regenerate Prisma client after schema changes
 
 Production migrations run automatically on container startup (`prisma migrate deploy`).
 
+### User admin scripts (dev)
+
+```bash
+pnpm db:users                          # list users, OAuth providers, pending OAuth registrations
+pnpm db:remove-users --email <addr>    # remove one user + their pending OAuth registrations
+pnpm db:remove-users --all             # remove every non-seed user + all pending OAuth registrations
+```
+
+These read `DATABASE_URL` from `.env`. Seed users (`teacher@`, `alice@`, `bob@example.com`) are never removed.
+
+### Operator scripts (production DB)
+
+The same scripts run against production RDS with `--env live`. They are operator-only tools: never imported by the app, never run in CI, and their AWS SDK dependency (`@aws-sdk/client-secrets-manager`) is a devDependency. This change adds no new infrastructure.
+
+**Connection.** With `--env live`, `DATABASE_URL` is fetched at runtime from AWS Secrets Manager using your ambient AWS credentials (`AWS_PROFILE` etc.). `.env` is not read. Pass the secret id/ARN with `--secret-id <id>` or `LIVE_DB_SECRET_ID` (the app secret is `archouse-learn/env`, whose `DATABASE_URL` key is used; a secret holding a raw URL also works). The secret is held in memory only — never stored locally, printed or logged. SSL is always on.
+
+**Private network.** RDS is in a private subnet, so open a tunnel first — an SSM port-forward (e.g. `aws ssm start-session --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters host=<db-endpoint>,portNumber=5432,localPortNumber=15432 --target <instance-id>`) or a bastion SSH tunnel — then point the fetched URL at the local end with `--host-override` / `--port-override`. Only host and port are rewritten; credentials, database and query are left alone.
+
+```bash
+export LIVE_DB_SECRET_ID=archouse-learn/env
+
+# Read-only listing (SELECT only, stdout only). Emails masked with --mask-emails,
+# and always masked when stdout is not a TTY.
+pnpm db:users:live --host-override localhost --port-override 15432 [--mask-emails]
+
+# Remove one user — DRY RUN by default: prints exactly what would be removed.
+pnpm db:remove-users:live --email <addr> --host-override localhost --port-override 15432
+
+# Actually delete: --confirm, then type the email exactly at the prompt.
+pnpm db:remove-users:live --email <addr> --confirm --host-override localhost --port-override 15432
+```
+
+`db-remove-users --env live` safeguards:
+
+- only `--email` is accepted; `--all` is refused
+- refuses to run when the `CI` env var is set, and refuses to delete without an interactive terminal
+- dry run unless `--confirm` is passed **and** the email is typed exactly at the prompt
+- seed emails are protected
+- all changes for the user run in one transaction (any failure rolls back): a pending `DeletionRequest` is marked `processed`, authored `ContentReport`s keep the report but have the reporter nulled, `PendingOAuthRegistration` rows for the email are deleted, and the user is deleted (cascading Accounts, Sessions, Subscriptions, Interests, reset tokens)
+- if the user has no pending `DeletionRequest`, `--no-request` is required and a warning is printed
+- users still referenced by courses, assignments, enrollments or lesson progress are reported as blocked and not touched
+- on success prints one audit line — timestamp, user id, counts and your OS username, never the email
+
 ## Other scripts
 
 ```bash

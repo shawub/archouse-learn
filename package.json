@@ -13,6 +13,10 @@
     "db:migrate": "prisma migrate dev",
     "db:seed": "tsx --env-file=.env prisma/seed.ts",
     "db:studio": "prisma studio",
+    "db:users": "tsx --env-file=.env scripts/db-users.ts",
+    "db:remove-users": "tsx --env-file=.env scripts/db-remove-users.ts",
+    "db:users:live": "tsx scripts/db-users.ts --env live",
+    "db:remove-users:live": "tsx scripts/db-remove-users.ts --env live",
     "postinstall": "prisma generate"
   },
   "dependencies": {
@@ -28,6 +32,7 @@
     "zod": "^3.23.0"
   },
   "devDependencies": {
+    "@aws-sdk/client-secrets-manager": "^3.1184.0",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.23.1",
