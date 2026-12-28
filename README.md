@@ -260,4 +260,5 @@ pnpm dev           # start dev server (http://localhost:3000)
 pnpm build         # production build
 pnpm start         # serve production build
 pnpm typecheck     # run tsc --noEmit
+pnpm test          # run the test suite (tsx --test over tests/**/*.test.ts[x])
 ```
