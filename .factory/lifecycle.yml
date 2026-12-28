@@ -1,0 +1,6 @@
+# Overrides factory.yml's lifecycle for this repo only (archouse-factory infra/README.md,
+# "Moving review to AgentCore"). Review runs on the Strands worker on Bedrock AgentCore;
+# every other stage stays on Docker. To roll back, delete this file or set runner: docker.
+stages:
+  review:
+    runner: agentcore
