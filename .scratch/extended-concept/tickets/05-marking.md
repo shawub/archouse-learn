@@ -12,3 +12,10 @@ Specifically:
 - What does a mark look like to a learner (score, written feedback, rubric)?
 - Does marking feed back into the loop (retry, next loop, remediation path)?
 - How does parent visibility of marks interact with the anonymous student model?
+
+## Carried in from [What is a learning loop?](../decisions/01-learning-loop.md)
+
+- Feedback on open-ended Check answers (anything not auto-markable) is decided here.
+- A Topic-level (end-of-topic) assessment was not added to Topics; consider it here.
+- The existing Assignment (attached to Course) is reconsidered here.
+- Only Check counts towards a Loop's result; Teach quick questions and Practise do not.
