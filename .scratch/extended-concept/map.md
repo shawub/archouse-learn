@@ -4,7 +4,7 @@ Coordinator: charting-extended-concept
 
 ## Destination
 
-An extended product concept spec for archouse learn that introduces parents as a third actor alongside teachers and learners, structures teaching content as pedagogically-grounded learning loops organised into curriculum-linked topics, establishes a platform-owned UK curriculum taxonomy/ontology with AI grounding and deviation detection, and adds marking capability, richer AI tools for teachers, and parent progress tracking — covering the three-actor identity and safeguarding model throughout.
+An extended product concept spec for archouse learn that introduces parents as a third actor alongside teachers and learners, structures teaching content as pedagogically-grounded learning loops organised into curriculum-linked topics, establishes a platform-owned UK curriculum taxonomy/ontology with AI grounding and deviation detection, and adds marking capability, richer AI tools for teachers, AI summaries of existing content for grab-and-go learning that leads into deeper learning, and parent progress tracking — covering the three-actor identity and safeguarding model throughout.
 
 ## Notes
 
@@ -47,3 +47,4 @@ Domain: UK schools, KeyStage KS1–KS4, 11 curriculum subjects. Builds on decisi
 - [ ] [06 — Parent tracking and progress visibility](tickets/06-parent-tracking.md) `blocked by 02`
 - [ ] [07 — AI teacher tools for content creation](tickets/07-ai-teacher-tools.md) `blocked by 04`
 - [ ] [08 — Topic and loop discovery for learners](tickets/08-discovery.md) `blocked by 02`
+- [ ] [09 — AI summaries for grab-and-go learning](tickets/09-ai-summaries.md) `blocked by 07, 08`
